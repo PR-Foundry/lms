@@ -16,8 +16,11 @@ IDENTITY_FIELDS = ("course", "member", "enrollment_from_batch")
 
 class LMSEnrollment(Document):
 	def on_trash(self):
-		# A learner's results in a course built with AI link the enrollment, so they go with it.
+		# A learner's results in a course built with AI link the enrollment, so they go with it, and
+		# so does their progress: left behind, it counted as a learner who had started the course.
 		frappe.db.delete("LMS Lesson Evidence", {"enrollment": self.name})
+		if self.course and frappe.db.get_value("LMS Course", self.course, "built_with_ai"):
+			frappe.db.delete("LMS Course Progress", {"course": self.course, "member": self.member})
 
 	def before_insert(self):
 		self.enforce_member_ownership()
@@ -154,9 +157,11 @@ AI_COURSE_DEFAULTS = {
 	"passed_on": None,
 	"acknowledged_on": None,
 	"signed_off_by": None,
-	"tutor_session": None,
 	"tutor_persona": None,
 	"learner_situations": None,
+	"learner_situations_on": None,
+	"learner_about": None,
+	"learner_about_on": None,
 }
 
 

@@ -4,7 +4,8 @@ import json
 import re
 import time
 from datetime import date, datetime
-from urllib.parse import quote, urlsplit
+from html import escape, unescape
+from urllib.parse import quote, unquote, urlsplit
 from zoneinfo import ZoneInfo
 
 import frappe
@@ -15,6 +16,7 @@ from frappe.desk.doctype.dashboard_chart.dashboard_chart import get_result
 from frappe.desk.doctype.notification_log.notification_log import make_notification_logs
 from frappe.desk.notifications import extract_mentions
 from frappe.model.document import Document
+from frappe.query_builder.functions import Locate
 from frappe.rate_limiter import rate_limit
 from frappe.utils import (
 	add_months,
@@ -25,11 +27,13 @@ from frappe.utils import (
 	fmt_money,
 	format_datetime,
 	get_datetime,
+	get_email_address,
 	get_frappe_version,
 	get_fullname,
 	get_system_timezone,
 	get_time,
 	get_url,
+	get_user_by_email,
 	getdate,
 	nowtime,
 	rounded,
@@ -214,9 +218,9 @@ def create_user(
 	ignore_permissions=False,
 ):
 	validate_email_address(email, True)
-	existing_user = frappe.db.exists("User", email)
+	existing_user = get_user_by_email(email)
 	if existing_user:
-		return frappe.get_doc("User", email)
+		return frappe.get_doc("User", existing_user)
 
 	first_name, last_name, full_name = process_user_names(first_name, last_name, full_name)
 	user_doc = create_user_document(
@@ -326,7 +330,10 @@ AI_LESSON_ICONS = {
 
 
 def get_lesson_icon(body: str, content: str):
+	from lms.lms.embeds import get_embed_config, is_tracked_video_block
+
 	if content:
+		config = get_embed_config()
 		for block in get_editorjs_blocks(content):
 			data = block.get("data") or {}
 			if block.get("type") == "upload" and (data.get("file_type") or "").lower() in [
@@ -337,12 +344,7 @@ def get_lesson_icon(body: str, content: str):
 			]:
 				return "icon-youtube"
 
-			if block.get("type") == "embed" and data.get("service") in [
-				"youtube",
-				"vimeo",
-				"cloudflareStream",
-				"bunnyStream",
-			]:
+			if is_tracked_video_block(block, config):
 				return "icon-youtube"
 
 			if block.get("type") == "quiz":
@@ -376,6 +378,7 @@ LESSON_PRIVATE_MEDIA_ENDPOINT = (
 QUESTION_PRIVATE_MEDIA_ENDPOINT = (
 	"/api/method/lms.lms.doctype.lms_question.lms_question.serve_question_resource?file_url="
 )
+DISCUSSION_PRIVATE_MEDIA_ENDPOINT = "/api/method/lms.lms.utils.serve_discussion_resource?file_url="
 
 
 def rewrite_private_media(content: str, endpoint: str | None = None) -> str:
@@ -408,6 +411,29 @@ def _readable_json(content: str) -> str:
 		return content
 
 
+def rewrite_private_media_links(html: str, endpoint: str) -> str:
+	"""rewrite_private_media for free-form HTML. Only src and href values change, so a
+	private URL shown as text cannot swallow the markup after it."""
+	if not html:
+		return html
+	return re.sub(
+		r'(\b(?:src|href)=")(/private/files/[^"]+)"',
+		lambda match: f'{match.group(1)}{endpoint}{quote(unescape(match.group(2)))}"',
+		html,
+	)
+
+
+def restore_private_media_links(html: str, endpoint: str) -> str:
+	"""Undo rewrite_private_media_links, for HTML edited in place from what a reader was sent."""
+	if not html:
+		return html
+	return re.sub(
+		r'(\b(?:src|href)=")' + re.escape(endpoint) + r'([^"]+)"',
+		lambda match: f'{match.group(1)}{escape(unquote(match.group(2)))}"',
+		html,
+	)
+
+
 def get_instructors(doctype: str, docname: str):
 	CourseInstructor = frappe.qb.DocType("Course Instructor")
 	User = frappe.qb.DocType("User")
@@ -435,11 +461,12 @@ def get_public_instructors(doctype: str, docname: str) -> list:
 
 
 def hide_user_emails(rows: list, *fields: str) -> list:
-	"""A User's name is their login email. Drop each of `fields` that names another
-	user, whatever the caller's roles; the caller keeps their own."""
+	"""Drop each of `fields` that names another user by ID or email, whatever the
+	caller's roles; the caller keeps their own."""
+	own = {frappe.session.user, frappe.utils.get_email_address()}
 	for row in rows:
 		for field in fields:
-			if row.get(field) != frappe.session.user:
+			if row.get(field) not in own:
 				row.pop(field, None)
 	return rows
 
@@ -505,7 +532,7 @@ def answers_as_student(doctype: str):
 
 
 # nosemgrep: security.guest-whitelisted-method - pre-existing grant, unchanged by this branch; the endpoint gates itself (guests get [] unless guest access is on and the course is published). Flagged only because semgrep ci re-scans the whole function when its body changes.
-@frappe.whitelist(allow_guest=True)
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
 @rate_limit(limit=500, seconds=60 * 60)
 @guest_access_required(list)
 def get_reviews(course: str):
@@ -983,7 +1010,7 @@ MAX_CHART_PERIODS = 366
 
 
 # nosemgrep: security.guest-whitelisted-method - pre-existing grant; this branch narrows it to the Statistics charts. Flagged only because the body changed.
-@frappe.whitelist(allow_guest=True)
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
 @rate_limit(limit=500, seconds=60 * 60)
 @guest_access_required(list)
 def get_chart_data(
@@ -1097,7 +1124,7 @@ def get_chart_details(
 
 
 # nosemgrep: security.guest-whitelisted-method - pre-existing grant, unchanged by this branch; guests are served only when guest access is on. Flagged only because the body changed.
-@frappe.whitelist(allow_guest=True)
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
 @rate_limit(limit=500, seconds=60 * 60)
 @guest_access_required(list)
 def get_course_completion_data():
@@ -1391,7 +1418,7 @@ def get_billing_country(country: str | None = None) -> str | None:
 
 	address_country = frappe.get_all(
 		"Address",
-		filters={"email_id": frappe.session.user},
+		filters={"email_id": get_email_address()},
 		pluck="country",
 		order_by="creation desc",
 		limit=1,
@@ -1541,7 +1568,8 @@ def resolve_page_length(limit_page_length=None, default: int = DEFAULT_PAGE_LENG
 	return min(max(page_length, 1), MAX_PAGE_LENGTH)
 
 
-@frappe.whitelist(allow_guest=True)  # nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
+# nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
 @rate_limit(limit=500, seconds=60 * 60)
 @guest_access_required(list)
 def get_courses(
@@ -1596,7 +1624,8 @@ def get_courses(
 	return courses
 
 
-@frappe.whitelist(allow_guest=True)  # nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
+# nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
 @rate_limit(limit=500, seconds=60 * 60)
 @guest_access_required(int)
 def get_course_count(filters: dict = None) -> int:
@@ -1647,7 +1676,7 @@ def as_filter_conditions(filters: dict) -> list:
 
 
 # nosemgrep: security.guest-whitelisted-method - pre-existing grant, unchanged by this branch; guests are served only when guest access is on. Flagged only because the body changed.
-@frappe.whitelist(allow_guest=True)
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
 @rate_limit(limit=500, seconds=60 * 60)
 @guest_access_required(list)
 def get_course_categories(filters: dict | None = None) -> list:
@@ -1686,7 +1715,7 @@ def category_options(categories: list[str]) -> list:
 
 
 # nosemgrep: security.guest-whitelisted-method - the batch list's own guest grant; guests are served only when guest access is on, and only category names of published batches.
-@frappe.whitelist(allow_guest=True)
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
 @rate_limit(limit=500, seconds=60 * 60)
 @guest_access_required(list)
 def get_batch_categories(filters: dict | None = None) -> list:
@@ -1833,18 +1862,21 @@ def get_featured_courses(
 
 
 def get_course_content_stats(course: str) -> dict:
-	"""Counts quiz blocks across a course's lessons."""
+	"""Counts a course's lessons and the quiz blocks across them. The lesson count is read live:
+	the course's stored count waits for the hourly statistics job after a lesson is added."""
 	quiz_count = 0
+	lessons = 0
 
 	for chapter in get_chapters(course):
 		lesson_rows = frappe.get_all("Lesson Reference", {"parent": chapter.name}, ["lesson"])
+		lessons += len(lesson_rows)
 		for row in lesson_rows:
 			content = frappe.db.get_value("Course Lesson", row.lesson, "content")
 			for block in get_editorjs_blocks(content):
 				if block.get("type") == "quiz":
 					quiz_count += 1
 
-	return {"quiz_count": quiz_count}
+	return {"quiz_count": quiz_count, "lessons": lessons}
 
 
 def get_course_fields():
@@ -1883,7 +1915,8 @@ def get_course_fields():
 	]
 
 
-@frappe.whitelist(allow_guest=True)  # nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
+# nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
 @rate_limit(limit=500, seconds=60 * 60)
 @guest_access_required(dict)
 @answers_as_student("LMS Course")
@@ -1976,7 +2009,9 @@ def get_categorized_courses(courses: list) -> dict:
 	}
 
 
-@frappe.whitelist(allow_guest=True)  # nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
+# No rate limit: learners load this on every lesson, and a per-IP limit would block teams behind one IP.
+# nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"], rate_limit=None)
 @guest_access_required(list)
 @answers_as_student("LMS Course")
 def get_course_outline(course: str, progress: bool = False, student_view: str | None = None) -> list:
@@ -2243,7 +2278,8 @@ def _gate_redirect(course: str) -> dict:
 	}
 
 
-@frappe.whitelist(allow_guest=True)  # nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
+# nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
 @rate_limit(limit=500, seconds=60 * 60)
 @guest_access_required(dict)
 @answers_as_student("LMS Course")
@@ -2434,7 +2470,8 @@ def can_view_batch(batch: str) -> bool:
 	return can_author_batch(batch)
 
 
-@frappe.whitelist(allow_guest=True)  # nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
+# nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
 @rate_limit(limit=500, seconds=60 * 60)
 @guest_access_required(dict)
 @answers_as_student("LMS Batch")
@@ -2649,6 +2686,12 @@ def get_quiz_with_questions(quiz: str, student_view: str | None = None) -> dict:
 	privileged = not student_view and bool(PRIVILEGED_ROLES & set(frappe.get_roles()))
 	withhold_questions = bool(reason) and not privileged
 
+	# Kept when the questions are withheld: the attempt history needs it to show
+	# instructor-graded scores as pending.
+	quiz_doc["is_open_ended"] = any(
+		row.get("type") == "Open Ended" for row in quiz_doc.get("questions") or []
+	)
+
 	questions_by_name = {}
 	if withhold_questions:
 		# Child rows only hold question names / marks; clearing them plus the
@@ -2739,7 +2782,7 @@ def get_assignment(name: str) -> dict:
 
 
 # nosemgrep: security.guest-whitelisted-method - pre-existing grant, unchanged by this branch; guests are served only when guest access is on. Flagged only because the body changed.
-@frappe.whitelist(allow_guest=True)
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
 @rate_limit(limit=500, seconds=60 * 60)
 @guest_access_required(list)
 @answers_as_student("LMS Batch")
@@ -2901,7 +2944,6 @@ def get_batch_student_progress(member: str, batch: str) -> dict:
 
 	details = get_batch_student_details(member)
 	calculate_student_progress(batch, details)
-	details.pop("email", None)
 	return hide_user_emails([details], "name")[0]
 
 
@@ -3008,7 +3050,7 @@ def get_batch_student_details(student: str) -> dict:
 	details = frappe.db.get_value(
 		"User",
 		student,
-		["full_name", "email", "username", "last_active", "user_image", "name"],
+		["full_name", "username", "last_active", "user_image", "name"],
 		as_dict=True,
 	)
 	details.last_active = format_datetime(details.last_active, "dd MMM YY")
@@ -3045,7 +3087,7 @@ def calculate_course_progress(batch_courses: list, details: dict):
 	for course in batch_courses:
 		progress = (
 			frappe.db.get_value(
-				"LMS Enrollment", {"course": course.course, "member": details.email}, "progress"
+				"LMS Enrollment", {"course": course.course, "member": details.name}, "progress"
 			)
 			or 0
 		)
@@ -3064,7 +3106,7 @@ def calculate_assessment_progress(assessments: list, details: dict):
 	for assessment in assessments:
 		title = frappe.db.get_value(assessment.assessment_type, assessment.assessment_name, "title")
 		assessment_info = has_submitted_assessment(
-			assessment.assessment_name, assessment.assessment_type, details.email
+			assessment.assessment_name, assessment.assessment_type, details.name
 		)
 		assessment_info.title = title
 		details.assessments.append(assessment_info)
@@ -3248,8 +3290,75 @@ def get_discussion_replies(topic: str):
 
 	for reply in replies:
 		reply.user = frappe.db.get_value("User", reply.owner, ["full_name", "user_image"], as_dict=True)
+		reply.reply = rewrite_private_media_links(reply.reply, DISCUSSION_PRIVATE_MEDIA_ENDPOINT)
 
 	return hide_user_emails(replies, "owner")
+
+
+# Same ceiling as the lesson and quiz media endpoints: one hit per image, often behind a
+# shared NAT, and a 429 shows only as a broken image.
+@frappe.whitelist()
+@rate_limit(limit=20000, seconds=60 * 60)
+def serve_discussion_resource(file_url: str):
+	"""Stream a private image from a discussion reply to anyone who can read the discussion.
+	Only replies written by the uploader count, so pasting someone else's private file URL
+	into a reply does not open it."""
+	from lms.lms.doctype.course_lesson.course_lesson import _download_name, _serve_private_file
+
+	frappe.has_permission("Discussion Reply", "read", throw=True)
+	if not isinstance(file_url, str):
+		frappe.throw(_("file_url must be a string"))
+
+	file_url = unquote(file_url)
+	if ".." in file_url or not file_url.startswith("/private/files/"):
+		frappe.throw(_("Invalid file path"))
+
+	uploads = frappe.get_all(
+		"File",
+		filters={"file_url": file_url, "is_private": 1},
+		fields=["owner", "file_name", "file_url"],
+		order_by="creation asc, name asc",
+	)
+	# The filter matches case-insensitively; the bytes on disk belong to one exact path.
+	uploads = [row for row in uploads if row.file_url == file_url]
+	if not uploads:
+		deny_discussion_resource(file_url, "no matching private file")
+		raise frappe.PermissionError
+
+	# Frappe stores identical files once, so people who upload the same image share its URL.
+	topics = get_topics_citing_upload(file_url, {upload.owner for upload in uploads})
+	if not any(can_access_topic(topic.reference_doctype, topic.reference_docname) for topic in topics):
+		deny_discussion_resource(file_url, "no readable discussion cites the file")
+		raise frappe.PermissionError
+
+	relative_path = file_url.removeprefix("/private")
+	return _serve_private_file(relative_path, _download_name(uploads[0].file_name, relative_path))
+
+
+def get_topics_citing_upload(file_url: str, uploaders: set[str]) -> list[dict]:
+	Reply = frappe.qb.DocType("Discussion Reply")
+	Topic = frappe.qb.DocType("Discussion Topic")
+	# Replies are stored as HTML, where an & in the URL is &amp;.
+	cited_url = escape(file_url, quote=False)
+	replies = (
+		frappe.qb.from_(Reply)
+		.join(Topic)
+		.on(Topic.name == Reply.topic)
+		.select(Reply.reply, Topic.reference_doctype, Topic.reference_docname)
+		.where(Reply.owner.isin(list(uploaders)) & (Locate(cited_url, Reply.reply) > 0))
+		.run(as_dict=True)
+	)
+	# LOCATE ignores case on MariaDB, and Diagram.png and diagram.png are different files.
+	return [reply for reply in replies if cited_url in reply.reply]
+
+
+def deny_discussion_resource(file_url: str, reason: str):
+	frappe.logger("lms.security").warning(
+		"Discussion resource access denied: user=%s file_url=%s reason=%s",
+		frappe.session.user,
+		file_url,
+		reason,
+	)
 
 
 @frappe.whitelist()
@@ -4096,7 +4205,8 @@ BATCH_CARD_FIELDS = [
 ]
 
 
-@frappe.whitelist(allow_guest=True)  # nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
+# nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
 @rate_limit(limit=500, seconds=60 * 60)
 @guest_access_required(list)
 def get_batches(
@@ -4150,7 +4260,8 @@ def update_batch_filters(filters: dict) -> None:
 		del filters["created"]
 
 
-@frappe.whitelist(allow_guest=True)  # nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
+# nosemgrep: frappe-semgrep-rules.rules.security.guest-whitelisted-method
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
 @rate_limit(limit=500, seconds=60 * 60)
 @guest_access_required(int)
 def get_batch_count(filters: dict = None) -> int:
@@ -4304,7 +4415,7 @@ def get_palette(full_name: str) -> list:
 
 
 # nosemgrep: security.guest-whitelisted-method - pre-existing grant, unchanged by this branch; guests are served only when guest access is on. Flagged only because the body changed.
-@frappe.whitelist(allow_guest=True)
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
 @rate_limit(limit=500, seconds=60 * 60)
 @guest_access_required(list)
 def get_related_courses(course: str) -> list:
@@ -4327,7 +4438,7 @@ def persona_captured():
 
 def validate_discussion_reply(doc: Document, method: str):
 	# Released frappe skips JSON-shaped HTML, and replies are mailed out as written.
-	doc.reply = sanitize_rich_text(doc.reply)
+	doc.reply = sanitize_rich_text(restore_private_media_links(doc.reply, DISCUSSION_PRIVATE_MEDIA_ENDPOINT))
 	topic = frappe.db.get_value(
 		"Discussion Topic", doc.topic, ["reference_doctype", "reference_docname"], as_dict=True
 	)
@@ -4340,6 +4451,14 @@ def validate_discussion_reply(doc: Document, method: str):
 
 	else:
 		frappe.throw(_("Replies can only be posted under a lesson or a batch."), frappe.PermissionError)
+
+
+def validate_discussion_topic(doc: Document, method: str):
+	# Readers are chosen by the lesson or batch, so a move shows other people's replies to new ones.
+	if not doc.is_new() and (
+		doc.has_value_changed("reference_doctype") or doc.has_value_changed("reference_docname")
+	):
+		frappe.throw(_("A discussion cannot be moved to another lesson or batch."), frappe.PermissionError)
 
 
 def validate_course_access(lesson: str):

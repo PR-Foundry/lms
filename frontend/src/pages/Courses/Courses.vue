@@ -60,12 +60,15 @@
 				@clear="clearFilters"
 			>
 				<template #filters>
-					<Dropdown :options="sortMenu">
+					<Dropdown v-slot="{ open }" :options="sortMenu">
 						<Button variant="subtle" data-testid="sort-button">
 							<template #prefix>
 								<span class="lucide-arrow-down-up size-4" />
 							</template>
 							{{ sortLabel }}
+							<template #suffix>
+								<MenuChevron :open="open" />
+							</template>
 						</Button>
 					</Dropdown>
 					<FilterSelect
@@ -172,12 +175,14 @@ import {
 	usePageMeta,
 } from 'frappe-ui'
 import FilterSelect from '@/components/Controls/FilterSelect.vue'
+import MenuChevron from '@/components/Controls/MenuChevron.vue'
 import ListToolbar from '@/components/Controls/ListToolbar.vue'
 import ListPage from '@/components/Layouts/pages/ListPage.vue'
 import EmptyStateActions from '@/components/EmptyStateActions.vue'
 import { computed, inject, onMounted, ref, watch } from 'vue'
 import { sessionStore } from '@/stores/session'
 import { canCreateCourse } from '@/utils'
+import { canImportData } from '@/utils/dataImport'
 import CourseCard from '@/components/CourseCard.vue'
 import CardSkeleton from '@/components/Skeletons/CardSkeleton.vue'
 import SkeletonText from '@/components/Skeletons/SkeletonText.vue'
@@ -567,6 +572,7 @@ const importMenu = computed(() => [
 			capture('course_import_clicked', { via: 'spreadsheet' })
 			router.push({ name: 'NewDataImport', params: { doctype: 'LMS Course' } })
 		},
+		condition: () => canImportData(user),
 	},
 	{
 		label: __('Import via ZIP'),

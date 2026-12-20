@@ -8,7 +8,8 @@ import {
 	shownTurn,
 	streamingShown,
 	withoutNarration,
-	withoutQuestions,
+	afterTheAsk,
+	asks,
 } from '@/utils/oneQuestion'
 
 describe('one question per turn', () => {
@@ -41,12 +42,41 @@ describe('one question per turn', () => {
 		])
 	})
 
-	it('takes the question out of a later message in the turn', () => {
+	it('drops a later message in the turn that asks again', () => {
 		expect(shownTurn(['Good. Where did you log it?', 'Noted. And who checked your fix?'])).toEqual([
 			'Good. Where did you log it?',
-			'Noted.',
+			'',
 		])
-		expect(withoutQuestions('Here it is. Ready?')).toBe('Here it is.')
+		expect(afterTheAsk('Here it is. Ready?')).toBe('')
+	})
+
+	it('keeps a later message that only tells them something', () => {
+		const told = 'The policy gives three months from the last incident.'
+		expect(shownTurn(['Good. Where did you log it?', told])).toEqual(['Good. Where did you log it?', told])
+		expect(shownTurn(['Good instinct.', 'A peer takes their place. Who is that?'])).toEqual([
+			'Good instinct.',
+			'A peer takes their place. Who is that?',
+		])
+	})
+
+	// Guards two messages at once: the first asked without a question mark, a tool ran, and
+	// the second asked something else.
+	it('counts an ask with no question mark as the turn\'s question', () => {
+		const first = "Thanks for telling me, that's a useful place to start. I'd like to know how you handled it, or what you would want to do if it happened again."
+		const second = "Thanks for being open about that, it's a common moment to feel unsure. What was said in that meeting, in a sentence or two?"
+		expect(asks(first)).toBe(true)
+		expect(shownTurn([first, second])).toEqual([first, ''])
+		expect(asks('Tell me what happened next.')).toBe(true)
+		expect(asks('Thanks for telling me, that gives me a clear picture.')).toBe(false)
+		expect(asks('I told them to let me know. Then the policy applies.')).toBe(false)
+
+		// A closing courtesy asks for nothing: the turn's real question still shows.
+		const courtesy = 'Good, that covers it. Let me know if anything is unclear.'
+		const real = 'Which message would you report first?'
+		expect(asks(courtesy)).toBe(false)
+		expect(shownTurn([courtesy, real])).toEqual([courtesy, real])
+		expect(asks('Tell me if you get stuck.')).toBe(false)
+		expect(asks('Thanks. Tell me what happened next.')).toBe(true)
 	})
 
 	it('lets the first question out while the reply is still streaming', () => {
@@ -58,8 +88,9 @@ describe('one question per turn', () => {
 			text: 'Good. Where did you log it?',
 			complete: true,
 		})
+		// Once the turn has asked, a later reply waits until it is whole: one that asks never shows.
 		expect(streamingShown('Noted. And who checked your fix? Here it', true)).toEqual({
-			text: 'Noted. Here it',
+			text: '',
 			complete: false,
 		})
 	})
@@ -95,5 +126,53 @@ describe('one question per turn', () => {
 			'Let me mark the steps you got right before we look at the order of the rest.'
 		expect(withoutNarration(teaching)).toBe(teaching)
 		expect(withoutNarration('Let me confirm, is it Friday?')).toBe('Let me confirm, is it Friday?')
+	})
+
+	it('keeps a dot inside a word or number in its sentence', () => {
+		expect(
+			withoutNarration('Your site lives at frappe.io. I will confirm that one now.')
+		).toBe('Your site lives at frappe.io.')
+		expect(withoutNarration('Version 2.5 fixed it. Over to you.')).toBe(
+			'Version 2.5 fixed it.'
+		)
+	})
+
+	it('drops a line that says what is left on the checklist, and keeps teaching', () => {
+		expect(withoutNarration('Good, you have that one. That was the last idea.')).toBe(
+			'Good, you have that one.'
+		)
+		expect(
+			withoutNarration('Nice. Just one more idea to go. When does the clock start?')
+		).toBe('Nice. When does the clock start?')
+		for (const rule of [
+			'Good point. Only two days are left to report it.',
+			'Keep the last piece of evidence safe.',
+			'There are two things left to check: the date and the signature.',
+			'The last idea is that you report within 24 hours, in writing.',
+			'Remember the last idea: report within 10 days.',
+		])
+			expect(withoutNarration(rule)).toBe(rule)
+	})
+
+	it('ends a sentence at a line break', () => {
+		expect(
+			withoutNarration('Exactly, report it to your manager first\nThat was the last idea.')
+		).toBe('Exactly, report it to your manager first')
+	})
+
+	it('keeps the line breaks after a dropped line', () => {
+		expect(
+			withoutNarration("I'll tick that off.\nTwo steps:\n1. Tell HR\n2. Keep the evidence")
+		).toBe('Two steps:\n1. Tell HR\n2. Keep the evidence')
+		expect(withoutNarration("Right. I'll confirm that now. Next, the deadline.")).toBe(
+			'Right. Next, the deadline.'
+		)
+	})
+
+	it('keeps a quoted message whole', () => {
+		const quoted =
+			'Brannoc messages you: "Great work today, and how about dinner tonight, just us." What do you do?'
+		expect(oneAsk(quoted)).toBe(quoted)
+		expect(shownTurn([quoted])).toEqual([quoted])
 	})
 })

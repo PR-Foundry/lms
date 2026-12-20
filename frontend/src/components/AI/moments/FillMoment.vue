@@ -24,14 +24,6 @@
 				</button>
 			</template>
 		</p>
-		<ul
-			v-if="result && wrongBlanks.length"
-			class="mt-2 space-y-0.5 text-p-xs text-ink-gray-7"
-		>
-			<li v-for="row in wrongBlanks" :key="row.blank">
-				{{ __('Blank {0}: {1}').format(row.blank, row.right) }}
-			</li>
-		</ul>
 		<div v-if="!result" class="mt-3 flex flex-wrap gap-2">
 			<Button
 				v-for="(piece, i) in pieces"
@@ -43,6 +35,22 @@
 				{{ piece }}
 			</Button>
 		</div>
+		<!-- After the check the words stay in view: the tutor may ask which of them fits. -->
+		<ul
+			v-else
+			class="mt-3 flex flex-wrap gap-2"
+			:aria-label="__('The words you could pick')"
+			data-testid="fill-pieces"
+		>
+			<li
+				v-for="(piece, i) in pieces"
+				:key="i"
+				class="rounded-4 border border-outline-gray-2 px-2 py-1 text-p-sm"
+				:class="used(i) ? 'text-ink-gray-6' : 'text-ink-gray-9'"
+			>
+				{{ piece }}
+			</li>
+		</ul>
 		<div v-if="!result" class="mt-3 flex items-center justify-between gap-3">
 			<span class="text-p-xs text-ink-gray-6">{{
 				__('Tap a piece to fill the next blank')

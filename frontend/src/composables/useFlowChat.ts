@@ -1,10 +1,35 @@
 import { computed, inject, onBeforeUnmount, ref, watch, type Ref } from 'vue'
 import { call } from 'frappe-ui'
 import type { Socket } from 'socket.io-client'
+import { withLearnerKey } from '@/utils/momentKey'
 
 export interface Moment {
 	id: string
 	moment: Record<string, any>
+	/** The tutor said its answer key was wrong, so it is keyed to the learner's answer. */
+	keyFixed?: boolean
+}
+
+/**
+ * What to key an exercise by where it is drawn. Most kinds copy the answer key once when they
+ * mount, so one whose key was fixed is drawn again.
+ */
+export const momentKey = (moment: Moment): string =>
+	moment.keyFixed ? `${moment.id}:key-fixed` : moment.id
+
+/**
+ * The copy of an exercise the messages hold now. A caller that kept the one it showed first,
+ * as the voice stage does, would miss a key fixed since.
+ */
+export const currentMoment = (
+	messages: { moments: Moment[] }[],
+	shown: Moment | null
+): Moment | null => {
+	if (!shown) return null
+	const current = messages
+		.flatMap((message) => message.moments)
+		.find((item) => item.id === shown.id)
+	return current ?? shown
 }
 
 export interface ChatMessage {
@@ -23,12 +48,20 @@ export interface ChatMessage {
 export const MOMENT_RESULT = 'MOMENT_RESULT '
 /** Sent, never shown, when a lesson turn left the learner nothing to answer. Kept in step with goals.py. */
 export const KEEP_GOING = 'KEEP_GOING'
+/** The key of a message shown while the server has not yet sent its copy back. */
+export const SENDING = 'sending'
 const hidden = (text: string) =>
 	text.startsWith(MOMENT_RESULT) || text.startsWith(KEEP_GOING)
 // The server's note on a role-play's last reply; never shown. Kept in step with goals.py.
 const SYSTEM_NOTE = '\n\n[SYSTEM NOTE] '
 // The start of a show_moment the server refused. Kept in step with tools.py.
 const NOT_SHOWN = 'NOT_SHOWN '
+// The start of a my_key_was_wrong that changed nothing. Kept in step with tools.py.
+const NOT_FIXED = 'NOT_FIXED '
+// Notes Flow adds to a learner's message for the model alone: today's date on a chat that
+// began on an earlier day, and what it remembers. The learner never typed them.
+const FLOW_NOTES = /\n?<(today|memory)>[\s\S]*?<\/\1>/g
+const typed = (text: string) => text.replace(FLOW_NOTES, '').trimEnd()
 
 interface FlowRow {
 	type: string
@@ -42,6 +75,8 @@ interface FlowRow {
 	session_id?: string
 	subagent_id?: string | null
 	tool_call_id?: string
+	/** On a tool_result: the call failed, such as arguments that did not fit the tool. */
+	is_error?: boolean
 }
 
 const API = 'frappe.flow.api.api'
@@ -54,7 +89,7 @@ const friendly = (message?: string | null): string | null => {
 	const text = message.toLowerCase()
 	if (text.includes('rate limit') || text.includes('429'))
 		return __(
-			'The AI is busy right now. Wait a minute, then send your message again.',
+			'The AI is busy right now. Wait a minute, then send your message again.'
 		)
 	return __('The AI could not reply this time. Try sending your message again.')
 }
@@ -84,7 +119,7 @@ const momentsOf = (content: unknown): Moment[] =>
 		? content
 				.filter(
 					(block) =>
-						block?.type === 'tool_call' && isTool(block.name, 'show_moment'),
+						block?.type === 'tool_call' && isTool(block.name, 'show_moment')
 				)
 				.map((block) => ({
 					id: block.id,
@@ -106,7 +141,7 @@ export function useFlowChat(
 		hideFirstMessage?: boolean
 		/** The method a reply is sent through; a role-play adds its own rules on top. */
 		runMethod?: string
-	} = {},
+	} = {}
 ) {
 	const socket = inject<Socket>('$socket')
 	const rows = ref<FlowRow[]>([])
@@ -121,19 +156,66 @@ export function useFlowChat(
 	let sending = false
 	let lastEventAt = 0
 	let watchdog: ReturnType<typeof setInterval> | null = null
+	// What the learner just sent, shown at once. The server's copy of it comes back a moment
+	// later, sometimes seconds, and until then the chat looked as if nothing was sent.
+	const justSent = ref<string | null>(null)
+	let justSentAt = 0
 
 	// What the server said to each tool call. A moment shows only once the server took it:
-	// one refused, because the learner has not agreed to exercises yet, never appears.
+	// one refused, because the learner has not agreed to exercises yet, never appears, and nor
+	// does one whose call failed, which the model sends again.
 	const toolReplies = computed(() => {
 		const replies = new Map<string, string>()
+		const failed = new Set<string>()
 		for (const row of rows.value)
-			if (row.type === 'tool_result' && row.tool_call_id)
+			if (row.type === 'tool_result' && row.tool_call_id) {
 				replies.set(row.tool_call_id, textOf(row.content))
-		return replies
+				if (row.is_error) failed.add(row.tool_call_id)
+			}
+		return { replies, failed }
 	})
 	const shown = (moment: Moment) => {
-		const reply = toolReplies.value.get(moment.id)
-		return reply !== undefined && !reply.startsWith(NOT_SHOWN)
+		const reply = toolReplies.value.replies.get(moment.id)
+		return (
+			reply !== undefined &&
+			!reply.startsWith(NOT_SHOWN) &&
+			!toolReplies.value.failed.has(moment.id)
+		)
+	}
+
+	// Exercises whose answer key the tutor said was wrong: the learner's answer stands.
+	const keyFixed = computed(() => {
+		const ids = new Set<string>()
+		for (const row of rows.value) {
+			if (row.type !== 'assistant_message' || !Array.isArray(row.content))
+				continue
+			for (const block of row.content) {
+				if (
+					block?.type !== 'tool_call' ||
+					!isTool(block.name, 'my_key_was_wrong')
+				)
+					continue
+				const moment = (block.arguments || {}).moment
+				const reply = toolReplies.value.replies.get(block.id)
+				if (
+					typeof moment === 'string' &&
+					reply !== undefined &&
+					!reply.startsWith(NOT_FIXED)
+				)
+					ids.add(moment)
+			}
+		}
+		return ids
+	})
+	const withFixedKey = (moment: Moment): Moment => {
+		const result = results.value[moment.id]
+		return keyFixed.value.has(moment.id) && result
+			? {
+					...moment,
+					moment: withLearnerKey(moment.moment, result),
+					keyFixed: true,
+			  }
+			: moment
 	}
 
 	const messages = computed<ChatMessage[]>(() => {
@@ -157,7 +239,7 @@ export function useFlowChat(
 					firstUserSkipped = true
 					continue
 				}
-				const text = textOf(row.content).split(SYSTEM_NOTE)[0]
+				const text = typed(textOf(row.content).split(SYSTEM_NOTE)[0])
 				if (hidden(text)) continue
 				out.push({
 					key: `u${row.seq}`,
@@ -175,7 +257,9 @@ export function useFlowChat(
 				if (mergeable && last?.role === 'assistant' && !last.text) {
 					last.text = text
 					last.tools.push(...toolsOf(row.content))
-					last.moments.push(...momentsOf(row.content).filter(shown))
+					last.moments.push(
+						...momentsOf(row.content).filter(shown).map(withFixedKey)
+					)
 				} else {
 					mergeable = true
 					out.push({
@@ -183,24 +267,35 @@ export function useFlowChat(
 						role: 'assistant',
 						text,
 						tools: toolsOf(row.content),
-						moments: momentsOf(row.content).filter(shown),
+						moments: momentsOf(row.content).filter(shown).map(withFixedKey),
 						turn,
 						ts: row.ts,
 					})
 				}
 			}
 		}
+		if (justSent.value !== null && !hidden(justSent.value))
+			out.push({
+				key: SENDING,
+				role: 'user',
+				text: justSent.value,
+				tools: [],
+				moments: [],
+				turn: turn + 1,
+				ts: justSentAt,
+			})
 		return out.filter(
 			(message) =>
-				message.text || message.moments.length || message.role === 'user',
+				message.text || message.moments.length || message.role === 'user'
 		)
 	})
 
 	/** The turn being written now: one per message from the learner, shown or hidden. */
 	const turn = computed(
 		() =>
-			rows.value.filter((row) => !row.subagent_id && row.type === 'user_message')
-				.length,
+			rows.value.filter(
+				(row) => !row.subagent_id && row.type === 'user_message'
+			).length
 	)
 
 	/** Each answered moment's result, keyed by the moment's id. */
@@ -208,11 +303,14 @@ export function useFlowChat(
 		const found: Record<string, Record<string, any>> = {}
 		for (const row of rows.value) {
 			if (row.type !== 'user_message') continue
-			const text = textOf(row.content).split(SYSTEM_NOTE)[0]
+			const text = typed(textOf(row.content).split(SYSTEM_NOTE)[0])
 			if (!text.startsWith(MOMENT_RESULT)) continue
 			try {
 				const result = JSON.parse(text.slice(MOMENT_RESULT.length))
-				if (result.id) found[result.id] = result
+				if (result.id)
+					found[result.id] = keyFixed.value.has(result.id)
+						? { ...result, correct: true }
+						: result
 			} catch {
 				// a malformed result is just not shown as answered
 			}
@@ -224,7 +322,9 @@ export function useFlowChat(
 	const exerciseOnScreen = computed(() => {
 		const last = messages.value[messages.value.length - 1]
 		return Boolean(
-			last?.role === 'assistant' && last.turn === turn.value && last.moments.length,
+			last?.role === 'assistant' &&
+				last.turn === turn.value &&
+				last.moments.length
 		)
 	})
 
@@ -235,6 +335,8 @@ export function useFlowChat(
 			if (row.seq <= cursor) return
 			cursor = row.seq
 			rows.value.push(row)
+			// The server's copy has arrived: it takes the place of the one shown meanwhile.
+			if (row.type === 'user_message') justSent.value = null
 		}
 		switch (row.type) {
 			case 'run_started':
@@ -267,13 +369,14 @@ export function useFlowChat(
 		loading.value = true
 		try {
 			// The active view is a snapshot; catching up from a cursor needs every row since it.
-			const data = await call(`${API}.entries`, {
+			// Through Learning: Flow refuses website users, and learners often are.
+			const data = await call('lms.lms.ai.api.session_entries', {
 				session: session.value,
 				since: cursor,
 				path: cursor ? 'all' : 'active',
 			})
 			const entries = (data.entries ?? []).sort(
-				(a: FlowRow, b: FlowRow) => (a.seq ?? 0) - (b.seq ?? 0),
+				(a: FlowRow, b: FlowRow) => (a.seq ?? 0) - (b.seq ?? 0)
 			)
 			entries.forEach(apply)
 			partial.value = ''
@@ -326,6 +429,7 @@ export function useFlowChat(
 	const start = async (name: string | null | undefined) => {
 		unsubscribe()
 		rows.value = []
+		justSent.value = null
 		partial.value = ''
 		cursor = 0
 		running.value = false
@@ -363,16 +467,30 @@ export function useFlowChat(
 		}
 	})
 
-	const send = async (text: string) => {
+	/** `spoken`: the learner said it aloud. A lesson's reply method counts it; Flow's own takes no
+	 * such argument, so it goes only to a method of the lesson's. */
+	const send = async (
+		text: string,
+		{ spoken = false }: { spoken?: boolean } = {}
+	) => {
 		if (!session.value || !text.trim()) return
 		running.value = true
 		error.value = null
 		sending = true
+		justSentAt = Date.now() / 1000
+		justSent.value = text
 		try {
-			await call(runMethod, { session: session.value, message: text })
+			await call(runMethod, {
+				session: session.value,
+				message: text,
+				...(spoken && runMethod !== `${API}.run` ? { spoken: 1 } : {}),
+			})
 			sending = false
 			await load()
 		} catch (err) {
+			// Refused by the server: it was never sent. A failed read after it was taken is not
+			// that, and the message stays until the server's copy comes.
+			if (sending) justSent.value = null
 			running.value = false
 			error.value = (err as Error)?.message ?? String(err)
 		} finally {

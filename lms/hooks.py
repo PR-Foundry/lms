@@ -14,6 +14,10 @@ app_email = "jannat@frappe.io"
 app_license = "AGPL"
 required_apps = ["frappe/payments"]
 
+# Frappe gives new users a random ID. The tests still use a user's email as their ID, so new
+# test users keep it; see frappe/frappe#47933.
+email_as_user_id_in_tests = True
+
 
 def get_lms_path():
 	"""Bench-wide: read once at import. Set lms_path in common_site_config.json."""
@@ -193,6 +197,7 @@ doc_events = {
 		"after_insert": "lms.lms.utils.handle_notifications",
 		"validate": "lms.lms.utils.validate_discussion_reply",
 	},
+	"Discussion Topic": {"validate": "lms.lms.utils.validate_discussion_topic"},
 	"Notification Log": {"on_change": "lms.lms.utils.publish_notifications"},
 	# One rule, two entry points: a child row whose stored parent is not the one it is
 	# being saved under answers to the parent it is leaving.
@@ -226,6 +231,7 @@ doc_events = {
 	"User": {
 		"validate": "lms.lms.user.validate_username_duplicates",
 		"before_insert": "lms.lms.user.add_lms_student_role",
+		"on_update": "lms.lms.user.update_copied_names",
 	},
 	# Product events for Pulse: one per step a site takes (see lms.lms.telemetry).
 	"LMS Course": {"on_update": "lms.lms.telemetry.course_saved"},
@@ -263,6 +269,7 @@ scheduler_events = {
 		"lms.lms.day1_email.send_day1_email",
 	],
 	"daily": [
+		"lms.lms.ai.about_learner.forget_expired",
 		"lms.job.doctype.job_opportunity.job_opportunity.update_job_openings",
 		"lms.lms.doctype.lms_payment.lms_payment.send_payment_reminder",
 		"lms.lms.doctype.lms_batch.lms_batch.send_batch_start_reminder",
@@ -435,4 +442,15 @@ standard_sidebar_items = [
 	{"name1": "quizzes", "is_standard": 1, "item_type": "Built-in"},
 	{"name1": "assignments", "is_standard": 1, "item_type": "Built-in"},
 	{"name1": "programming_exercises", "is_standard": 1, "item_type": "Built-in"},
+]
+
+# Kept when the site cache is cleared, as renaming a course does: a learner's place in a lesson
+# or role-play, material being read, what Flow drafted or found, and where a renamed course went.
+persistent_cache_keys = [
+	"lms:*",
+	"lms_reading_*",
+	"lms_course_reading:*",
+	"lms_course_outcome:*",
+	"lms_check_rewritten:*",
+	"lms_course_found_material:*",
 ]

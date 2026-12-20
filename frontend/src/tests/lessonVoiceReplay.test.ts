@@ -29,6 +29,7 @@ const flow = vi.hoisted(() => ({
 	running: false,
 	handlers: {} as Record<string, (event: unknown) => void>,
 	sent: [] as string[],
+	spoken: [] as boolean[],
 	shown: {} as Record<string, string>,
 	stalled: false,
 }))
@@ -65,7 +66,7 @@ vi.mock('frappe-ui', () => {
 				}),
 		}),
 		call: vi.fn(async (method: string, args: Record<string, any>) => {
-			if (method === 'frappe.flow.api.api.entries')
+			if (method === 'lms.lms.ai.api.session_entries')
 				return {
 					entries: flow.rows.filter((row) => (row.seq as number) > (args.since || 0)),
 					running: flow.running,
@@ -74,6 +75,7 @@ vi.mock('frappe-ui', () => {
 				return { shown: flow.shown, stalled: flow.stalled }
 			if (method === 'lms.lms.ai.api.lesson_reply') {
 				flow.sent.push(args.message)
+				flow.spoken.push(Boolean(args.spoken))
 				flow.running = true
 				row({ type: 'user_message', content: args.message })
 				return {}
@@ -117,7 +119,11 @@ vi.mock('@/composables/useVoice', async () => {
 		}),
 	}
 })
-vi.mock('@/utils/dayjs', () => ({ default: () => ({ format: () => '' }) }))
+// A message just sent carries its time, so the chat asks for `unix` too.
+vi.mock('@/utils/dayjs', () => {
+	const at = () => ({ format: () => '', toISOString: () => '' })
+	return { default: Object.assign(at, { unix: at }) }
+})
 
 /** A row in Flow's log, as the entries call and the socket both carry it. */
 function row(fields: Record<string, unknown>) {
@@ -290,7 +296,7 @@ describe('a typed lesson', () => {
 		voice.mode = 'type'
 		// The typed transcript scrolls to the newest message; jsdom has no scrolling.
 		Element.prototype.scrollTo = () => {}
-		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
 		const first = exercise('m1', 'Pick the safe lift.')
 		row({ type: 'user_message', content: 'BRIEF {}' })
 		row({
@@ -322,6 +328,141 @@ describe('a typed lesson', () => {
 		await flushPromises()
 		expect(wrapper.find('[data-block="m2"]').exists()).toBe(true)
 		expect(wrapper.text()).not.toContain('Your next exercise is on its way')
+	})
+})
+
+describe('a typed lesson, with time spent writing the exercise', () => {
+	// Guards the slow wait after an answer: the 7 seconds count from when the feedback showed,
+	// so the time Lumi spends writing the exercise is not added on top.
+	it('counts the reading time from when the feedback showed', async () => {
+		voice.mode = 'type'
+		Element.prototype.scrollTo = () => {}
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+		const first = exercise('m1', 'Pick the safe lift.')
+		row({ type: 'user_message', content: 'BRIEF {}' })
+		row({
+			type: 'assistant_message',
+			content: [
+				{ type: 'text', text: 'Try this one.' },
+				{ type: 'tool_call', id: 'm1', name: 'lms__show_moment', arguments: { moment: first.moment } },
+			],
+		})
+		row({ type: 'tool_result', tool_call_id: 'm1', content: 'Shown to the learner.' })
+		const wrapper = await openLesson('Where do you work?')
+		wrapper.findComponent(MomentBlock).vm.$emit('answer', { id: 'm1', correct: true })
+		await flushPromises()
+
+		const feedback = 'Good call, that lift keeps your back straight.'
+		emit({ type: 'run_started' })
+		await flushPromises()
+		emit({ type: 'text_delta', text: feedback })
+		await flushPromises()
+		expect(wrapper.text()).toContain(feedback)
+
+		// Lumi takes 4 seconds to write the exercise.
+		vi.advanceTimersByTime(4000)
+		const next = exercise('m2', 'Tap the hazards.')
+		emit(
+			row({
+				type: 'assistant_message',
+				content: [
+					{ type: 'text', text: feedback },
+					{ type: 'tool_call', id: 'm2', name: 'lms__show_moment', arguments: { moment: next.moment } },
+				],
+			})
+		)
+		emit(row({ type: 'tool_result', tool_call_id: 'm2', content: 'Shown to the learner.' }))
+		flow.running = false
+		emit({ type: 'run_ended' })
+		await flushPromises()
+		expect(wrapper.find('[data-block="m2"]').exists()).toBe(false)
+
+		vi.advanceTimersByTime(2900)
+		await flushPromises()
+		expect(wrapper.find('[data-block="m2"]').exists()).toBe(false)
+		vi.advanceTimersByTime(100)
+		await flushPromises()
+		expect(wrapper.find('[data-block="m2"]').exists()).toBe(true)
+	})
+
+	it('starts the count again when she writes more after a slow tool', async () => {
+		voice.mode = 'type'
+		Element.prototype.scrollTo = () => {}
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+		const wrapper = await openLesson('Ready for an exercise?')
+		await wrapper.find('textarea.composer').setValue('yes')
+		await wrapper.find('textarea.composer').trigger('keydown', { key: 'Enter' })
+		await flushPromises()
+
+		emit({ type: 'run_started' })
+		emit({ type: 'text_delta', text: 'Let me look that up.' })
+		await flushPromises()
+		emit(row({ type: 'assistant_message', content: [{ type: 'text', text: 'Let me look that up.' }] }))
+		await flushPromises()
+		// A tool takes 8 seconds, then she explains and shows the exercise.
+		vi.advanceTimersByTime(8000)
+		const explanation = 'The policy names your manager as the first contact.'
+		emit({ type: 'text_delta', text: explanation })
+		await flushPromises()
+		const next = exercise('m2', 'Tap the hazards.')
+		emit(
+			row({
+				type: 'assistant_message',
+				content: [
+					{ type: 'text', text: explanation },
+					{ type: 'tool_call', id: 'm2', name: 'lms__show_moment', arguments: { moment: next.moment } },
+				],
+			})
+		)
+		emit(row({ type: 'tool_result', tool_call_id: 'm2', content: 'Shown to the learner.' }))
+		flow.running = false
+		emit({ type: 'run_ended' })
+		await flushPromises()
+		expect(wrapper.find('[data-block="m2"]').exists()).toBe(false)
+		vi.advanceTimersByTime(7000)
+		await flushPromises()
+		expect(wrapper.find('[data-block="m2"]').exists()).toBe(true)
+	})
+})
+
+describe('a typed lesson, with a line that shows only once saved', () => {
+	// Once a turn has asked its question, a later line does not stream: it shows when saved. The
+	// 7 seconds count from then, not from the question before a slow tool.
+	it('counts the reading time from when the saved line showed', async () => {
+		voice.mode = 'type'
+		Element.prototype.scrollTo = () => {}
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+		const wrapper = await openLesson('Ready for an exercise?')
+		await wrapper.find('textarea.composer').setValue('yes')
+		await wrapper.find('textarea.composer').trigger('keydown', { key: 'Enter' })
+		await flushPromises()
+
+		emit({ type: 'run_started' })
+		const asked = 'Which of these fits your team best?'
+		emit({ type: 'text_delta', text: asked })
+		await flushPromises()
+		emit(row({ type: 'assistant_message', content: [{ type: 'text', text: asked }] }))
+		await flushPromises()
+		vi.advanceTimersByTime(8000)
+		const line = 'Here is one to try first.'
+		const next = exercise('m2', 'Tap the hazards.')
+		emit(
+			row({
+				type: 'assistant_message',
+				content: [
+					{ type: 'text', text: line },
+					{ type: 'tool_call', id: 'm2', name: 'lms__show_moment', arguments: { moment: next.moment } },
+				],
+			})
+		)
+		emit(row({ type: 'tool_result', tool_call_id: 'm2', content: 'Shown to the learner.' }))
+		flow.running = false
+		emit({ type: 'run_ended' })
+		await flushPromises()
+		expect(wrapper.find('[data-block="m2"]').exists()).toBe(false)
+		vi.advanceTimersByTime(7000)
+		await flushPromises()
+		expect(wrapper.find('[data-block="m2"]').exists()).toBe(true)
 	})
 })
 
@@ -477,6 +618,16 @@ describe('a spoken lesson, replayed', () => {
 		await learnerTurn(wrapper, 'answer:m5')
 		await serverTurn({ learner: null, replies: [{ text: 'Spot on. What do you do next?' }] })
 		expect(sentences(voice.said)).toEqual(['Spot on.', 'What do you do next?'])
+	})
+
+	// Counted for the product event of whether learners would rather speak or type.
+	it('marks what the learner said aloud as spoken, and an exercise answer as not', async () => {
+		const wrapper = await openLesson('Ready for an exercise?')
+		flow.spoken = []
+		await learnerTurn(wrapper, 'yes I am ready to try one now')
+		await serverTurn({ learner: null, replies: [{ text: '', moments: [exercise('m6', 'Tap the hazards.')] }] })
+		await learnerTurn(wrapper, 'answer:m6')
+		expect(flow.spoken).toEqual([true, false])
 	})
 
 	it('stays silent while paused and says what arrived meanwhile once resumed', async () => {

@@ -72,8 +72,8 @@ const KINDS = {
 	},
 	bet: {
 		component: BetMoment,
-		icon: 'lucide-dices',
-		label: __('Place your bet'),
+		icon: 'lucide-split',
+		label: __('Your call'),
 	},
 	choose: {
 		component: ChooseMoment,
@@ -88,7 +88,7 @@ const KINDS = {
 	sort: {
 		component: SortMoment,
 		icon: 'lucide-group',
-		label: __('Sort them'),
+		label: __('Group them'),
 	},
 	match: {
 		component: MatchMoment,

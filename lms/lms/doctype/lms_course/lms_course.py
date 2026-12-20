@@ -8,7 +8,7 @@ import frappe
 from frappe import _
 from frappe.desk.doctype.notification_log.notification_log import make_notification_logs
 from frappe.model.document import Document
-from frappe.utils import cint, comma_and, escape_html, flt, today
+from frappe.utils import cint, comma_and, escape_html, flt, get_email_addresses, today
 
 from lms.lms.doctype.course_lesson.course_lesson import get_valid_question_count
 from lms.lms.people import PeopleTable
@@ -178,6 +178,7 @@ class LMSCourse(Document):
 				self.set(field, kept)
 
 	def on_trash(self):
+		self._delete_drafted_quizzes()
 		for doctype in COURSE_OWNED_DOCTYPES:
 			frappe.db.delete(doctype, {"course": self.name})
 		self._remove_from_programs()
@@ -194,9 +195,19 @@ class LMSCourse(Document):
 			count = frappe.db.count("LMS Program Course", {"parent": program, "parenttype": "LMS Program"})
 			frappe.db.set_value("LMS Program", program, "course_count", count)
 
+	def _delete_drafted_quizzes(self):
+		"""The checks Lumi drafted for a course AI built belong to it and go with it, as a rebuild
+		of its plan takes them; one somebody took stays, unlinked below, with their results. Read
+		while the lessons that place them are still there."""
+		from lms.lms.ai import course_plan
+
+		for quiz in course_plan.drafted_quizzes(self.name):
+			course_plan.delete_quiz(quiz)
+
 	def _unlink_authored_work(self):
 		"""Authored assessments and graded work outlive the course."""
 		frappe.db.set_value("LMS Quiz", {"course": self.name}, {"course": None, "lesson": None})
+		frappe.db.set_value("LMS Quiz", {"drafted_for_course": self.name}, "drafted_for_course", None)
 		frappe.db.set_value("LMS Quiz Submission", {"course": self.name}, "course", None)
 		frappe.db.set_value(
 			"LMS Assignment Submission", {"course": self.name}, {"course": None, "lesson": None}
@@ -225,15 +236,16 @@ class LMSCourse(Document):
 		}
 
 		for user in interested_users:
+			email, first_name = frappe.db.get_value("User", user.user, ["email", "first_name"])
 			# sendmail only writes the Email Queue row, so the email commits or rolls
 			# back together with email_sent below.
 			try:
 				frappe.sendmail(
-					recipients=user.user,
+					recipients=email,
 					subject=subject,
 					header=[subject, "green"],
 					template="lms_course_interest",
-					args={**args, "first_name": frappe.db.get_value("User", user.user, "first_name")},
+					args={**args, "first_name": first_name},
 				)
 			except frappe.OutgoingEmailError:
 				# No outgoing email account: launch the course anyway and leave the
@@ -248,7 +260,11 @@ class LMSCourse(Document):
 
 	def autoname(self):
 		if not self.name:
-			self.name = generate_slug(self.title, "LMS Course")
+			from lms.lms.ai.course_plan import renamed_away
+
+			# A name a course was renamed from stays out of use while it still leads to the new one:
+			# a tab open on it would otherwise save into a different course.
+			self.name = generate_slug(self.title, "LMS Course", reserved=renamed_away())
 
 	def __repr__(self):
 		return f"<Course#{self.name}>"
@@ -305,7 +321,9 @@ def send_email_notification_for_published_courses(courses):
 	brand_logo = frappe.db.get_single_value("Website Settings", "banner_image")
 	subject = _("A new course has been published on {0}").format(brand_name)
 	template = "published_course_notification"
-	students = frappe.get_all("User", {"enabled": 1}, pluck="name")
+	students = frappe.get_all(
+		"User", {"enabled": 1, "name": ("not in", frappe.STANDARD_USERS)}, pluck="email"
+	)
 
 	for course in courses:
 		instructors = get_instructors("LMS Course", course.name)
@@ -320,7 +338,7 @@ def send_email_notification_for_published_courses(courses):
 		}
 
 		frappe.sendmail(
-			recipients=instructors,
+			recipients=get_email_addresses(instructor.name for instructor in instructors),
 			bcc=students,
 			subject=subject,
 			template=template,

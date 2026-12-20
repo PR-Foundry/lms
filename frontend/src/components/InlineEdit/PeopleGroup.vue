@@ -43,7 +43,7 @@
 				</MultiSelect>
 			</template>
 		</SettingRow>
-		<div class="py-3.5">
+		<div class="-mx-2 px-2 py-3.5">
 			<MultiLink
 				:modelValue="members"
 				doctype="User"
@@ -132,7 +132,7 @@ async function load(users: string[]): Promise<void> {
 }
 watch(() => [owner.value, ...members.value], load, { immediate: true })
 
-const nameOf = (member: string) => details.value[member]?.full_name || member
+const nameOf = (member: string) => details.value[member]?.full_name ?? ''
 const eligible = (member: string) =>
 	ROLES[props.doctype].filter((role) =>
 		details.value[member]?.eligible_roles.includes(role)

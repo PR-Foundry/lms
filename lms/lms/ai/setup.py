@@ -18,12 +18,13 @@ from lms.lms.permissions import is_learning_admin  # noqa: E402
 
 # Flow names an app's agents `<app>/<title>`; sessions open them by that name.
 PLAN_DRAFTER = "lms/Learning Plan Drafter"
-QUERIES = "lms/Learning Queries"
 ROLE_PLAY = "lms/Learning Role-play"
 GRADER = "lms/Learning Grader"
 TUTOR = "lms/Learning Tutor"
 OUTCOME_WRITER = "lms/Learning Outcome Writer"
 MATERIAL_FINDER = "lms/Learning Material Finder"
+QUESTION_WRITER = "lms/Learning Question Writer"
+KEY_IDEA_WRITER = "lms/Learning Key Idea Writer"
 
 
 def _title(agent: str) -> str:
@@ -98,18 +99,6 @@ def ensure_agents() -> None:
 		),
 		(
 			Agent(
-				name=_title(QUERIES),
-				model=model,
-				description="Answers a learner's questions from their course's material.",
-				instructions=prompts.QUERIES,
-				tools=[tools.search_my_goal_sources],
-				max_iterations=12,
-				auto_approve=True,
-			),
-			(LEARNER_ROLE, *ADMIN_ROLES),
-		),
-		(
-			Agent(
 				name=_title(TUTOR),
 				model=model,
 				description="Teaches a learner one to one, starting from what they already know.",
@@ -121,6 +110,7 @@ def ensure_agents() -> None:
 					tools.remember_situation,
 					tools.judge_reply,
 					tools.confirm_idea,
+					tools.my_key_was_wrong,
 					tools.finish_teaching,
 				],
 				max_iterations=12,
@@ -160,6 +150,30 @@ def ensure_agents() -> None:
 				instructions=prompts.OUTCOME_WRITER,
 				tools=[tools.save_suggested_outcome],
 				max_iterations=4,
+				auto_approve=True,
+			),
+			(BUILDER_ROLE, *ADMIN_ROLES),
+		),
+		(
+			Agent(
+				name=_title(KEY_IDEA_WRITER),
+				model=model,
+				description="Suggests key ideas a lesson with Lumi does not cover yet, from the course's material.",
+				instructions=prompts.KEY_IDEA_WRITER,
+				tools=[tools.offer_key_ideas],
+				max_iterations=4,
+				auto_approve=True,
+			),
+			(BUILDER_ROLE, *ADMIN_ROLES),
+		),
+		(
+			Agent(
+				name=_title(QUESTION_WRITER),
+				model=model,
+				description="Writes a check's questions again, from the course's key ideas and material.",
+				instructions=prompts.QUESTION_WRITER,
+				tools=[tools.save_check_questions],
+				max_iterations=6,
 				auto_approve=True,
 			),
 			(BUILDER_ROLE, *ADMIN_ROLES),

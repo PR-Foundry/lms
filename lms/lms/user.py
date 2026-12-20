@@ -6,6 +6,7 @@ from frappe.core.doctype.user.user import get_signup_limit
 from frappe.model.naming import append_number_if_name_exists
 from frappe.rate_limiter import rate_limit
 from frappe.utils import cint, escape_html, random_string
+from frappe.website.doctype.website_settings.website_settings import get_signup_roles
 from frappe.website.utils import cleanup_page_name, is_signup_disabled
 
 from lms.lms.utils import get_country_code, get_lms_route
@@ -54,7 +55,7 @@ def sign_up(email: str, full_name: str, verify_terms: bool, user_category: str):
 	if frappe.db.get("User", {"email": email}):
 		return reply
 
-	default_role = frappe.db.get_single_value("Portal Settings", "default_role")
+	signup_roles = get_signup_roles()
 
 	# Concurrent signups deadlock on User insert (Frappe doesn't retry 1213); retry, and append roles pre-insert to keep it to one transaction.
 	for attempt in range(3):
@@ -74,8 +75,7 @@ def sign_up(email: str, full_name: str, verify_terms: bool, user_category: str):
 			)
 			user.flags.ignore_permissions = True
 			user.flags.ignore_password_policy = True
-			if default_role:
-				user.append_roles(default_role)
+			user.append_roles(*signup_roles)
 			user.insert()
 			break
 		except frappe.DuplicateEntryError:
@@ -119,3 +119,47 @@ def on_login(login_manager):
 	default_app = frappe.db.get_single_value("System Settings", "default_app")
 	if default_app == "lms":
 		frappe.local.response["home_page"] = get_lms_route()
+
+
+def update_copied_names(user, method=None):
+	"""LMS records keep a copy of a person's name (learner, evaluator, mentor) for
+	certificates, lists and reports, so a name changed on the profile must reach
+	the records already made."""
+	if not user.has_value_changed("full_name"):
+		return
+	for doctype, fieldname, link_field in _fields_copying_full_name():
+		table = frappe.qb.DocType(doctype)
+		(
+			frappe.qb.update(table)
+			.set(table[fieldname], user.full_name)
+			.where(table[link_field] == user.name)
+		).run()
+		# A later save fetches the name again from cached copies of these records.
+		frappe.clear_document_cache(doctype)
+
+
+# A Course Evaluator is named after its user, so a link to one holds the user's name too.
+PERSON_DOCTYPES = ("User", "Course Evaluator")
+
+
+def _fields_copying_full_name() -> list[tuple[str, str, str]]:
+	"""(doctype, field, link field) for every LMS field that fetches a person's full name."""
+	DocField = frappe.qb.DocType("DocField")
+	DocType = frappe.qb.DocType("DocType")
+	rows = (
+		frappe.qb.from_(DocField)
+		.join(DocType)
+		.on(DocType.name == DocField.parent)
+		.select(DocField.parent, DocField.fieldname, DocField.fetch_from)
+		.where(DocField.fetch_from.like("%.full_name"))
+		.where(DocType.module == "LMS")
+		.where(DocType.issingle == 0)
+		.where(DocType.is_virtual == 0)
+	).run()
+	fields = []
+	for doctype, fieldname, fetch_from in rows:
+		link_field = fetch_from.split(".")[0]
+		link = frappe.get_meta(doctype).get_field(link_field)
+		if link and link.fieldtype == "Link" and link.options in PERSON_DOCTYPES:
+			fields.append((doctype, fieldname, link_field))
+	return fields

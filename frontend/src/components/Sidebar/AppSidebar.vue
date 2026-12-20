@@ -109,17 +109,22 @@
 						<div class="flex flex-col gap-3">
 							<div class="flex items-center gap-2">
 								<div class="flex flex-1 gap-1" aria-hidden="true">
+									<!-- Filled from the left by how many are done, whichever they are. -->
 									<span
-										v-for="(done, index) in profileSteps"
+										v-for="index in profileSteps.length"
 										:key="index"
 										class="h-1 flex-1 rounded-full"
-										:class="done ? 'bg-surface-gray-7' : 'bg-surface-gray-3'"
+										:class="
+											index <= profileStepsDone
+												? 'bg-surface-gray-7'
+												: 'bg-surface-gray-3'
+										"
 									/>
 								</div>
 								<span class="text-p-xs text-ink-gray-6">
 									{{
 										__('{0} of {1}').format(
-											profileSteps.filter(Boolean).length,
+											profileStepsDone,
 											profileSteps.length
 										)
 									}}
@@ -167,9 +172,21 @@
 				:active="false"
 				:onClick="toggleHelp"
 			/>
+			<SidebarItem
+				v-if="canSendFeedback"
+				:label="__('Feedback')"
+				icon="lucide-message-square"
+				:active="false"
+				:onClick="() => (showFeedbackModal = true)"
+			/>
 			<SidebarCollapseButton class="mt-1" />
 		</div>
 		<HelpPanel v-if="seesHelp && helpOpen" />
+		<TrialFeedbackModal
+			v-if="showFeedbackModal"
+			v-model="showFeedbackModal"
+			:content="trialFeedbackContent()"
+		/>
 	</Sidebar>
 	<CommandPalette v-model="settingsStore.isCommandPaletteOpen" />
 </template>
@@ -204,6 +221,9 @@ import { TrialBanner } from '@framework/ui/components/TrialBanner/index'
 import { useTelemetry } from '@framework/ui/telemetry/index'
 import UserDropdown from '@/components/Sidebar/UserDropdown.vue'
 import TrialCard from '@/components/Sidebar/TrialCard.vue'
+import TrialFeedbackModal from '@/components/Modals/TrialFeedbackModal.vue'
+import { useCanSendTrialFeedback } from '@/composables/useTrialCard'
+import { trialFeedbackContent } from '@/utils/trialFeedback'
 import { isV1CloudAdmin } from '@/composables/cloudSettings'
 import SidebarLink from '@/components/Sidebar/SidebarLink.vue'
 import SidebarCollapseButton from '@/components/Sidebar/SidebarCollapseButton.vue'
@@ -219,6 +239,8 @@ let sidebarStore = useSidebar()
 const socket = inject('$socket')
 const sidebarLinks = ref(null)
 const { capture } = useTelemetry()
+const canSendFeedback = useCanSendTrialFeedback()
+const showFeedbackModal = ref(false)
 const isInstructor = ref(false)
 const { sidebarSettings, programs, loadSidebarSettings } = useSettings()
 const settingsStore = useSettings()
@@ -370,6 +392,9 @@ const profileSteps = computed(() => [
 	Boolean(userResource.data?.headline),
 	Boolean(userResource.data?.bio),
 ])
+const profileStepsDone = computed(
+	() => profileSteps.value.filter(Boolean).length
+)
 
 const profileIsComplete = computed(() => {
 	return (

@@ -3,10 +3,10 @@ import sys
 import types
 
 import frappe
-from frappe.tests import UnitTestCase
-from frappe.tests.utils import FrappeTestCase
+from frappe.tests import IntegrationTestCase, UnitTestCase
 
 from lms import raven_provider
+from lms.lms.people import GRADER, add_missing_rows
 from lms.raven_provider import (
 	ProviderDataError,
 	default_evaluator,
@@ -60,7 +60,7 @@ class TestOptionalRavenIntegrationImport(UnitTestCase):
 			module.default_evaluator({"rule_type": "No Such Rule"})
 
 
-class TestAllEnrolledIncludesBatchOnlyStudents(FrappeTestCase):
+class TestAllEnrolledIncludesBatchOnlyStudents(IntegrationTestCase):
 	"""'All Enrolled Students' must not drop students who only have a batch enrollment.
 
 	LMS Batch Enrollment mirrors itself into one LMS Enrollment per Batch Course row, so a
@@ -138,7 +138,7 @@ class TestAllEnrolledIncludesBatchOnlyStudents(FrappeTestCase):
 		self.assertIn(self.batch_only.name, self._matched("Paid"))
 
 
-class TestStudentsOfBatchesRule(FrappeTestCase):
+class TestStudentsOfBatchesRule(IntegrationTestCase):
 	@classmethod
 	def setUpClass(cls):
 		super().setUpClass()
@@ -193,7 +193,7 @@ class TestStudentsOfBatchesRule(FrappeTestCase):
 		self.assertNotIn(self.out_of_batch.name, matched)
 
 
-class TestStudentsOfCoursesRule(FrappeTestCase):
+class TestStudentsOfCoursesRule(IntegrationTestCase):
 	@classmethod
 	def setUpClass(cls):
 		super().setUpClass()
@@ -271,7 +271,7 @@ class TestStudentsOfCoursesRule(FrappeTestCase):
 		self.assertIn(self.in_course.name, matched)
 
 
-class TestPaymentFilter(FrappeTestCase):
+class TestPaymentFilter(IntegrationTestCase):
 	"""Paid / Free filters against real LMS Payment rows.
 
 	The other suites only ever assert that a payment-less enrollee is excluded from
@@ -404,7 +404,7 @@ class TestBatchEnrollmentIndex(UnitTestCase):
 		)
 
 
-class TestStudentScope(FrappeTestCase):
+class TestStudentScope(IntegrationTestCase):
 	"""The Student cascade's two ends: All, and Enrolled across both scopes."""
 
 	@classmethod
@@ -524,7 +524,7 @@ class TestStudentScope(FrappeTestCase):
 				default_evaluator({"rule_type": gone, "payment_filter": "Any"})
 
 
-class TestStaffRule(FrappeTestCase):
+class TestStaffRule(IntegrationTestCase):
 	"""Staff rule: three role choices and one tagging choice.
 
 	Course Creator, Evaluator and Moderator each name a Frappe role, which is
@@ -570,16 +570,11 @@ class TestStaffRule(FrappeTestCase):
 		# Tagged the way older data is: People now refuses a role-less instructor, but
 		# such rows survive the migration, and these cases are about exactly them.
 		_tag_legacy_instructor("LMS Course", cls.course, cls.users["instructor"].name)
-		# The other per-record tagging: LMS Course.evaluator links Course Evaluator.
-		# A different user from the platform-role evaluator, so a test naming one
-		# cannot pass by accident on the other.
-		# nosemgrep: lms-unjustified-ignore-permissions - test fixture, seeding the rows the cases read back
-		frappe.get_doc(
-			{"doctype": "Course Evaluator", "evaluator": cls.users["assigned_evaluator"].name}
-		).insert(ignore_permissions=True)
-		frappe.db.set_value(
-			"LMS Course", cls.course, "evaluator", cls.users["assigned_evaluator"].name, update_modified=False
-		)
+		# The other per-record tagging: a Grader in the course's People. A different
+		# user from the platform-role evaluator, so a test naming one cannot pass by
+		# accident on the other.
+		cls.users["assigned_evaluator"].add_roles("Batch Evaluator")
+		add_missing_rows("LMS Course", cls.course, [(cls.users["assigned_evaluator"].name, GRADER)])
 
 	def _rule(self, **kwargs) -> dict:
 		base = {
@@ -630,7 +625,7 @@ class TestStaffRule(FrappeTestCase):
 	def test_assigned_evaluator_is_not_the_platform_evaluator_role(self):
 		"""The two "Evaluator"s name different people, which is the whole reason
 		they are separate branches. `evaluator` holds the Batch Evaluator role and
-		is named on no record; `assigned_evaluator` is named on the course."""
+		is a Grader nowhere; `assigned_evaluator` also is a Grader on the course."""
 		assigned = default_evaluator(self._assigned(assigned_as="Evaluator"))
 		self.assertNotIn(self.users["evaluator"].name, assigned)
 
@@ -780,9 +775,9 @@ class TestStaffRule(FrappeTestCase):
 			self.assertIn(choice, message)
 
 
-class TestStaffScopedToABatch(FrappeTestCase):
+class TestStaffScopedToABatch(IntegrationTestCase):
 	"""The batch half of "Assigned on", which reads Course Instructor rows whose
-	parent is a batch, and the evaluator named on the batch's Batch Course rows.
+	parent is a batch, and the Graders in the batch's People.
 	"""
 
 	@classmethod
@@ -807,6 +802,24 @@ class TestStaffScopedToABatch(FrappeTestCase):
 				"send_welcome_email": 0,
 			}
 		).insert()
+		cls.second_grader = frappe.get_doc(
+			{
+				"doctype": "User",
+				"email": "raven-batch-second-grader@example.com",
+				"first_name": "Second Grader",
+				"send_welcome_email": 0,
+			}
+		).insert()
+		cls.revoked_grader = frappe.get_doc(
+			{
+				"doctype": "User",
+				"email": "raven-batch-revoked-grader@example.com",
+				"first_name": "Revoked Grader",
+				"send_welcome_email": 0,
+			}
+		).insert()
+		cls.evaluator.add_roles("Batch Evaluator")
+		cls.second_grader.add_roles("Batch Evaluator")
 		# nosemgrep: lms-unjustified-ignore-permissions - test fixture, seeding the rows the cases read back
 		frappe.get_doc({"doctype": "Course Evaluator", "evaluator": cls.evaluator.name}).insert(
 			ignore_permissions=True
@@ -830,6 +843,17 @@ class TestStaffScopedToABatch(FrappeTestCase):
 		# Tagged the way older data is, as in TestStaffRule: both users hold no LMS role.
 		frappe.db.delete("Course Instructor", {"parent": cls.batch.name, "parenttype": "LMS Batch"})
 		_tag_legacy_instructor("LMS Batch", cls.batch.name, cls.instructor.name)
+		# Two Graders; the Batch Course row names only the first, as the default. The
+		# third row's user no longer holds Batch Evaluator, so no longer grades.
+		add_missing_rows(
+			"LMS Batch",
+			cls.batch.name,
+			[
+				(cls.evaluator.name, GRADER),
+				(cls.second_grader.name, GRADER),
+				(cls.revoked_grader.name, GRADER),
+			],
+		)
 		frappe.db.set_value("Batch Course", cls.batch.courses[0].name, "evaluator", cls.evaluator.name)
 		cls.elsewhere = frappe.get_doc(
 			{
@@ -869,7 +893,7 @@ class TestStaffScopedToABatch(FrappeTestCase):
 		)
 		self.assertNotIn(self.instructor.name, members)
 
-	def test_evaluator_scoped_to_its_batch_reads_the_batch_course_row(self):
+	def test_evaluator_scoped_to_its_batch_names_every_grader(self):
 		members = default_evaluator(
 			self._assigned(
 				assigned_as="Evaluator",
@@ -877,7 +901,7 @@ class TestStaffScopedToABatch(FrappeTestCase):
 				staff_scope_batches=[self.batch.name],
 			)
 		)
-		self.assertIn(self.evaluator.name, members)
+		self.assertEqual(members, {self.evaluator.name, self.second_grader.name})
 
 	def test_both_unions_the_course_and_batch_scopes(self):
 		members = default_evaluator(

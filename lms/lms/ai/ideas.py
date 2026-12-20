@@ -38,26 +38,35 @@ def unconfirmed(evidence_name: str) -> list[dict]:
 	return [idea for idea in all_ideas if not state.get(idea["idea"], {}).get("confirmed")]
 
 
-def record_moment(evidence_name: str, idea: int | None, correct: bool, confidence: str | None) -> None:
-	"""Count a missed moment against its idea; a confident miss counts as a misconception."""
+def record_moment(evidence_name: str, idea: int | None, correct: bool) -> None:
+	"""Count a missed moment against its idea."""
 	if idea is None or correct:
 		return
 	evidence, all_ideas = _record(evidence_name)
 	if not 0 <= cint(idea) < len(all_ideas):
 		return
 	entry = progress(evidence).get(cint(idea), {})
-	sure = confidence in ("fairly sure", "certain")
-	_update(
-		evidence,
-		cint(idea),
-		misses=cint(entry.get("misses")) + 1,
-		sure_misses=cint(entry.get("sure_misses")) + int(sure),
-	)
+	_update(evidence, cint(idea), misses=cint(entry.get("misses")) + 1)
+
+
+def forgive_miss(evidence_name: str, idea: int, moment: str) -> bool:
+	"""Take back the miss an exercise counted when its own answer key was wrong, once per exercise,
+	so the tutor's mistake does not send the learner back to an idea they had right."""
+	evidence, all_ideas = _record(evidence_name)
+	if not 0 <= cint(idea) < len(all_ideas):
+		return False
+	entry = progress(evidence).get(cint(idea), {})
+	forgiven = entry.get("forgiven") or []
+	if moment in forgiven or not cint(entry.get("misses")):
+		return False
+	_update(evidence, cint(idea), misses=cint(entry.get("misses")) - 1, forgiven=[*forgiven, moment])
+	return True
 
 
 def weakness(entry: dict) -> int:
-	"""How much an idea needs another look: re-taught, missed, or confidently wrong."""
-	return 2 * int(bool(entry.get("taught"))) + cint(entry.get("misses")) + 2 * cint(entry.get("sure_misses"))
+	"""How much an idea needs another look: re-taught or missed. No exercise asks how sure the
+	learner is any more, so a miss counts the same whatever they would have said."""
+	return 2 * int(bool(entry.get("taught"))) + cint(entry.get("misses"))
 
 
 def pick(questions: list[dict], weak: dict[int, int], count: int) -> list[int]:
